@@ -6,7 +6,6 @@
 -- play_records.is_duanju 由 013 负责，无需在此重复。
 -- ============================================
 
-ALTER TABLE manga_shelf ADD COLUMN latest_chapter_id TEXT;
-ALTER TABLE manga_shelf ADD COLUMN latest_chapter_name TEXT;
-ALTER TABLE manga_shelf ADD COLUMN latest_chapter_count INTEGER;
-ALTER TABLE manga_shelf ADD COLUMN unread_chapter_count INTEGER;
+-- 006_manga.sql 已在新建 manga_shelf 时包含上述列。
+-- 全新 D1 上重复执行 ALTER 会报 duplicate column name 并中止迁移。
+-- 历史库的缺失列由部署工作流在迁移前逐列补齐；本迁移保留为兼容占位。

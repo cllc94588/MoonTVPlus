@@ -14,7 +14,7 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    name: Deploy to Cloudflare Pages
+    name: Deploy to Cloudflare Workers
 
     steps:
       - name: Checkout source code
@@ -31,6 +31,9 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Type check
+        run: pnpm run typecheck
 
       - name: Set environment variables
         run: |
@@ -102,8 +105,10 @@ jobs:
           append_var() {
             local var_name=$1
             local var_value=$2
+            local escaped_value
             if [ -n "$var_value" ]; then
-              echo "$var_name = \"$var_value\"" >> wrangler.toml
+              escaped_value="$(printf '%s' "$var_value" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+              printf '%s = "%s"\n' "$var_name" "$escaped_value" >> wrangler.toml
             fi
           }
 
@@ -178,8 +183,7 @@ jobs:
             done
           fi
           
-          echo "Updated wrangler.toml:"
-          cat wrangler.toml
+          echo "Updated wrangler.toml without printing secret values."
 
       - name: Build for Cloudflare
         run: pnpm run build:cloudflare
@@ -201,16 +205,16 @@ jobs:
             exit 0
           fi
 
-          echo "Running D1 database migrations..."
+          echo "Ensuring legacy manga columns on existing databases..."
+          wrangler d1 execute moontvplus --remote --command="ALTER TABLE manga_shelf ADD COLUMN latest_chapter_id TEXT" >/dev/null 2>&1 || true
+          wrangler d1 execute moontvplus --remote --command="ALTER TABLE manga_shelf ADD COLUMN latest_chapter_name TEXT" >/dev/null 2>&1 || true
+          wrangler d1 execute moontvplus --remote --command="ALTER TABLE manga_shelf ADD COLUMN latest_chapter_count INTEGER" >/dev/null 2>&1 || true
+          wrangler d1 execute moontvplus --remote --command="ALTER TABLE manga_shelf ADD COLUMN unread_chapter_count INTEGER" >/dev/null 2>&1 || true
 
-          for migration_file in ./migrations/*.sql; do
-            if [ -f "$migration_file" ]; then
-              echo "Executing migration: $(basename $migration_file)"
-              wrangler d1 execute moontvplus --remote --file="$migration_file" || echo "⚠️ Migration may have been skipped (already applied)"
-            fi
-          done
+          echo "Applying pending D1 migrations with Wrangler tracking..."
+          wrangler d1 migrations apply moontvplus --remote
 
-          echo "✅ Migrations completed"
+          echo "✅ D1 migrations are up to date"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
