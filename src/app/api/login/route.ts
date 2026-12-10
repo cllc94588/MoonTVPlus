@@ -303,6 +303,11 @@ export async function POST(req: NextRequest) {
       password === process.env.PASSWORD
     ) {
       recordLoginSuccess(clientIp);
+      try {
+        await db.getUserInfoV2(username);
+      } catch (error) {
+        console.error('Failed to ensure owner database record:', error);
+      }
 
       // 验证成功，设置认证cookie
       const deviceInfo = getDeviceInfo(req);
