@@ -2,9 +2,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getAuthInfoFromCookie, parseAuthInfo } from '@/lib/auth';
+import { verifyAuthInfoSignature } from '@/lib/auth-signature';
 import { db } from '@/lib/db';
 import { refreshAccessToken } from '@/lib/middleware-auth';
-import { TOKEN_CONFIG } from '@/lib/refresh-token';
 
 export const runtime = 'nodejs';
 
@@ -31,21 +31,25 @@ function buildRefreshResponse(authToken?: string | null) {
   return NextResponse.json(body);
 }
 
+function unauthorizedResponse() {
+  return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+}
+
 export async function POST(request: NextRequest) {
   const authInfo = getAuthInfoFromCookie(request);
 
   if (!authInfo) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    return unauthorizedResponse();
   }
 
   if (STORAGE_TYPE === 'localstorage') {
     if (!authInfo.password || authInfo.password !== process.env.PASSWORD) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      return unauthorizedResponse();
     }
 
     const authCookie = request.cookies.get('auth');
     if (!authCookie?.value) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      return unauthorizedResponse();
     }
 
     const response = buildRefreshResponse(authCookie.value);
@@ -56,7 +60,7 @@ export async function POST(request: NextRequest) {
       expires,
       sameSite: 'lax',
       httpOnly: false,
-      secure: false,
+      secure: process.env.NODE_ENV === 'production',
     });
     return response;
   }
@@ -69,37 +73,44 @@ export async function POST(request: NextRequest) {
     !authInfo.refreshToken ||
     !authInfo.refreshExpires
   ) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    return unauthorizedResponse();
+  }
+
+  if (!(await verifyAuthInfoSignature(authInfo, process.env.PASSWORD || ''))) {
+    console.warn('Refresh rejected: invalid auth signature');
+    return unauthorizedResponse();
   }
 
   const now = Date.now();
 
   if (authInfo.username === process.env.USERNAME) {
     if (authInfo.role !== 'owner') {
-      return NextResponse.json({ error: 'Role changed' }, { status: 401 });
+      console.warn('Refresh rejected: owner role mismatch');
+      return unauthorizedResponse();
     }
   } else {
     const userInfo = await db.getUserInfoV2(authInfo.username);
 
     if (!userInfo) {
-      return NextResponse.json({ error: 'User not found' }, { status: 401 });
+      console.warn('Refresh rejected: user not found');
+      return unauthorizedResponse();
     }
 
     if (userInfo.banned) {
-      return NextResponse.json({ error: 'User banned' }, { status: 403 });
+      console.warn('Refresh rejected: user banned');
+      return unauthorizedResponse();
     }
 
     if (userInfo.role !== authInfo.role) {
-      return NextResponse.json({ error: 'Role changed' }, { status: 401 });
+      console.warn('Refresh rejected: role changed');
+      return unauthorizedResponse();
     }
   }
 
   // 只检查 Refresh Token 是否过期
   if (now >= authInfo.refreshExpires) {
-    return NextResponse.json(
-      { error: 'Refresh token expired' },
-      { status: 401 }
-    );
+    console.warn('Refresh rejected: refresh token expired');
+    return unauthorizedResponse();
   }
 
   // 只要 Refresh Token 有效，就允许刷新（即使 Access Token 已过期）
@@ -113,7 +124,7 @@ export async function POST(request: NextRequest) {
   );
 
   if (!newAuthData) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    return unauthorizedResponse();
   }
 
   const response = buildRefreshResponse(newAuthData);
@@ -123,7 +134,7 @@ export async function POST(request: NextRequest) {
     expires,
     sameSite: 'lax',
     httpOnly: false,
-    secure: false,
+    secure: process.env.NODE_ENV === 'production',
   });
   return response;
 }

@@ -163,7 +163,9 @@ export async function GET(request: NextRequest) {
             adFilter || yellowFilter
               ? `${baseUrl}/api/cms-proxy?api=${encodeURIComponent(site.api)}${
                   adFilter ? '&adFilter=true' : ''
-                }${yellowFilter ? '&yellowFilter=true' : ''}`
+                }${
+                  yellowFilter ? '&yellowFilter=true' : ''
+                }&token=${encodeURIComponent(token)}`
               : site.api,
           searchable: 1,
           quickSearch: 1,

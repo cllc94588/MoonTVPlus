@@ -1,6 +1,8 @@
 import { NextRequest } from 'next/server';
 
 import { isAccessTokenInvalidated } from './access-token-invalidation';
+import { parseAuthInfoValue, verifyAuthInfoSignature } from './auth-signature';
+import { timingSafeStringEqual } from './secure-compare';
 
 export type AuthInfo = {
   password?: string;
@@ -33,31 +35,7 @@ function getAuthTokenFromHeader(value: string): string {
 }
 
 export function parseAuthInfo(value?: string | null): AuthInfo | null {
-  if (!value) {
-    return null;
-  }
-
-  let decoded = value;
-
-  try {
-    decoded = decodeURIComponent(decoded);
-  } catch (error) {
-    decoded = value;
-  }
-
-  if (decoded.includes('%')) {
-    try {
-      decoded = decodeURIComponent(decoded);
-    } catch (error) {
-      decoded = value;
-    }
-  }
-
-  try {
-    return JSON.parse(decoded) as AuthInfo;
-  } catch (error) {
-    return null;
-  }
+  return parseAuthInfoValue(value);
 }
 
 // 从cookie获取认证信息 (服务端使用)
@@ -79,6 +57,46 @@ export function getAuthInfoFromCookie(request: NextRequest): AuthInfo | null {
 
   const authInfo = parseAuthInfo(authCookie.value);
   return isAccessTokenInvalidated(authInfo) ? null : authInfo;
+}
+
+export async function getVerifiedAuthInfo(
+  authInfo: AuthInfo | null
+): Promise<AuthInfo | null> {
+  if (!authInfo) {
+    return null;
+  }
+
+  const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
+
+  if (storageType === 'localstorage') {
+    if (!authInfo.password || !process.env.PASSWORD) {
+      return null;
+    }
+    return timingSafeStringEqual(authInfo.password, process.env.PASSWORD)
+      ? authInfo
+      : null;
+  }
+
+  if (
+    !authInfo.username ||
+    !authInfo.role ||
+    typeof authInfo.timestamp !== 'number' ||
+    !authInfo.signature ||
+    !authInfo.refreshExpires ||
+    Date.now() >= authInfo.refreshExpires
+  ) {
+    return null;
+  }
+
+  return (await verifyAuthInfoSignature(authInfo, process.env.PASSWORD || ''))
+    ? authInfo
+    : null;
+}
+
+export async function getVerifiedAuthInfoFromCookie(
+  request: NextRequest
+): Promise<AuthInfo | null> {
+  return getVerifiedAuthInfo(getAuthInfoFromCookie(request));
 }
 
 // 从cookie获取认证信息 (客户端使用)
@@ -123,9 +141,13 @@ export function clearAuthCookie(): void {
 
   try {
     // 清除 auth cookie，设置过期时间为过去
-    document.cookie = 'auth=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+    document.cookie =
+      'auth=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
     // 如果有其他域名或路径的cookie，也尝试清除
-    document.cookie = 'auth=; path=/; domain=' + window.location.hostname + '; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+    document.cookie =
+      'auth=; path=/; domain=' +
+      window.location.hostname +
+      '; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
   } catch (error) {
     console.error('[Auth] Failed to clear cookie:', error);
   }

@@ -4,6 +4,7 @@ import type { AdminConfig } from '@/lib/admin.types';
 import { fetchConfigSubscription } from '@/lib/config-subscription';
 import { db } from '@/lib/db';
 import { hasFeaturePermission } from '@/lib/permissions';
+import { timingSafeStringEqual } from '@/lib/secure-compare';
 import {
   buildTVBoxBridgeSourceValue,
   getActiveTVBoxBridgeConfigUrl,
@@ -19,7 +20,7 @@ export async function authorizeTVBoxSubscription(token: string | null) {
   }
   if (
     process.env.TVBOX_SUBSCRIBE_TOKEN &&
-    token === process.env.TVBOX_SUBSCRIBE_TOKEN
+    timingSafeStringEqual(token, process.env.TVBOX_SUBSCRIBE_TOKEN)
   ) {
     return {
       ok: true as const,

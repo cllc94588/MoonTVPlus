@@ -40,6 +40,7 @@ const EMPTY_ROOM_GRACE_MS = 30_000; // 空房间保留多久
 interface SocketMeta {
   ws: CfWebSocket;
   userId: string;
+  userName: string;
 }
 
 interface SocketRoomInfo {
@@ -76,8 +77,25 @@ function generateRoomId(): string {
   return Math.random().toString(36).substring(2, 8).toUpperCase();
 }
 
+function generateOwnerToken(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 function generateMessageId(): string {
   return `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+}
+
+function toClientRoom(room: Room, includeOwnerToken: boolean): Room {
+  const { password, ownerToken, ...safeRoom } = room;
+  return {
+    ...safeRoom,
+    hasPassword: Boolean(password),
+    ...(includeOwnerToken ? { ownerToken } : {}),
+  };
 }
 
 export class WatchRoomHub {
@@ -106,15 +124,28 @@ export class WatchRoomHub {
       return new Response('Expected WebSocket upgrade', { status: 426 });
     }
 
+    const encodedUserName = request.headers.get('x-moontv-user-name') || '';
+    let userName = '';
+    try {
+      userName = decodeURIComponent(encodedUserName).trim();
+    } catch {
+      userName = '';
+    }
+    if (!userName) {
+      return new Response('Unauthorized', { status: 401 });
+    }
+
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
     server.accept();
 
     const socketId = this.nextSocketId();
-    this.sockets.set(socketId, { ws: server, userId: socketId });
+    this.sockets.set(socketId, { ws: server, userId: socketId, userName });
 
-    server.addEventListener('message', (event) => this.onMessage(socketId, event));
+    server.addEventListener('message', (event) =>
+      this.onMessage(socketId, event)
+    );
     server.addEventListener('close', () => this.onClose(socketId));
     server.addEventListener('error', () => this.onClose(socketId));
 
@@ -184,7 +215,12 @@ export class WatchRoomHub {
 
   // ---------------------------------------------------------------- 事件分发
 
-  private dispatch(socketId: string, event: string, args: unknown[], ackId?: number): void {
+  private dispatch(
+    socketId: string,
+    event: string,
+    args: unknown[],
+    ackId?: number
+  ): void {
     const meta = this.sockets.get(socketId);
     if (!meta) return;
 
@@ -198,6 +234,7 @@ export class WatchRoomHub {
     switch (event) {
       case 'room:create': {
         const data = (args[0] || {}) as ClientCreateData;
+        const userName = meta.userName;
         const roomId = generateRoomId();
         const room: Room = {
           id: roomId,
@@ -207,8 +244,8 @@ export class WatchRoomHub {
           isPublic: data.isPublic,
           roomType: data.roomType || 'sync',
           ownerId: socketId,
-          ownerName: data.userName,
-          ownerToken: generateRoomId(),
+          ownerName: userName,
+          ownerToken: generateOwnerToken(),
           memberCount: 1,
           currentState: null,
           createdAt: Date.now(),
@@ -216,7 +253,7 @@ export class WatchRoomHub {
         };
         const member: Member = {
           id: socketId,
-          name: data.userName,
+          name: userName,
           isOwner: true,
           lastHeartbeat: Date.now(),
         };
@@ -225,15 +262,16 @@ export class WatchRoomHub {
         this.socketToRoom.set(socketId, {
           roomId,
           userId: socketId,
-          userName: data.userName,
+          userName,
           isOwner: true,
         });
-        ack({ success: true, room });
+        ack({ success: true, room: toClientRoom(room, true) });
         break;
       }
 
       case 'room:join': {
         const data = (args[0] || {}) as ClientJoinData;
+        const userName = meta.userName;
         const room = this.rooms.get(data.roomId);
         if (!room) {
           ack({ success: false, error: '房间不存在' });
@@ -246,14 +284,21 @@ export class WatchRoomHub {
 
         // 房主凭 ownerToken 重连：接管房主身份
         let isOwner = false;
-        if (data.ownerToken && data.ownerToken === room.ownerToken) {
+        if (
+          data.ownerToken &&
+          data.ownerToken === room.ownerToken &&
+          userName === room.ownerName
+        ) {
           isOwner = true;
           room.ownerId = socketId;
           room.lastOwnerHeartbeat = Date.now();
         }
         // 房主本人走邀请链接（没带令牌）：拒绝，避免以房员身份进来
-        if (!isOwner && data.userName && data.userName === room.ownerName) {
-          ack({ success: false, error: '你是该房间房主，无法通过邀请链接加入' });
+        if (!isOwner && userName === room.ownerName) {
+          ack({
+            success: false,
+            error: '你是该房间房主，无法通过邀请链接加入',
+          });
           return;
         }
 
@@ -262,7 +307,7 @@ export class WatchRoomHub {
 
         const member: Member = {
           id: socketId,
-          name: data.userName,
+          name: userName,
           isOwner,
           lastHeartbeat: Date.now(),
         };
@@ -283,14 +328,14 @@ export class WatchRoomHub {
         this.socketToRoom.set(socketId, {
           roomId: data.roomId,
           userId: socketId,
-          userName: data.userName,
+          userName,
           isOwner,
         });
 
         this.toRoom(data.roomId, 'room:member-joined', [member], socketId);
         ack({
           success: true,
-          room,
+          room: toClientRoom(room, isOwner),
           members: Array.from(roomMembers?.values() || []),
         });
         break;
@@ -301,7 +346,9 @@ export class WatchRoomHub {
         break;
 
       case 'room:list': {
-        const publicRooms = Array.from(this.rooms.values()).filter((room) => room.isPublic);
+        const publicRooms = Array.from(this.rooms.values())
+          .filter((room) => room.isPublic)
+          .map((room) => toClientRoom(room, false));
         ack(publicRooms);
         break;
       }
@@ -378,7 +425,10 @@ export class WatchRoomHub {
           ack({ success: false, error: '房间不存在' });
           return;
         }
-        if (room.ownerToken !== data.ownerToken) {
+        if (
+          meta.userName !== room.ownerName ||
+          room.ownerToken !== data.ownerToken
+        ) {
           ack({ success: false, error: '房主身份验证失败' });
           return;
         }
@@ -398,7 +448,8 @@ export class WatchRoomHub {
         const helperRoomId = this.helperToRoom.get(socketId);
         const roomId = info?.roomId || helperRoomId;
         if (!roomId) return;
-        if (helperRoomId && this.screenHelpers.get(helperRoomId) !== socketId) return;
+        if (helperRoomId && this.screenHelpers.get(helperRoomId) !== socketId)
+          return;
         if (info && !info.isOwner) return;
 
         this.applyState(roomId, args[0] as Room['currentState']);
@@ -410,7 +461,8 @@ export class WatchRoomHub {
         const helperRoomId = this.helperToRoom.get(socketId);
         const roomId = info?.roomId || helperRoomId;
         if (!roomId) return;
-        if (helperRoomId && this.screenHelpers.get(helperRoomId) !== socketId) return;
+        if (helperRoomId && this.screenHelpers.get(helperRoomId) !== socketId)
+          return;
         if (info && !info.isOwner) return;
 
         this.applyState(roomId, null);
@@ -421,7 +473,8 @@ export class WatchRoomHub {
       case 'screen:viewer-ready': {
         if (!info) return;
         const room = this.rooms.get(info.roomId);
-        if (!room || info.isOwner || room.currentState?.type !== 'screen') return;
+        if (!room || info.isOwner || room.currentState?.type !== 'screen')
+          return;
 
         const target = this.screenHelpers.get(info.roomId) || room.ownerId;
         this.toSocket(target, 'screen:viewer-ready', [{ userId: socketId }]);
@@ -434,13 +487,18 @@ export class WatchRoomHub {
       case 'screen:ice': {
         const data = (args[0] || {}) as SignalingData;
         if (!info && !this.helperToRoom.get(socketId)) return;
-        this.toSocket(data.targetUserId, event, [this.signalingPayload(event, socketId, data)]);
+        this.toSocket(data.targetUserId, event, [
+          this.signalingPayload(event, socketId, data),
+        ]);
         break;
       }
 
       case 'chat:message': {
         if (!info) return;
-        const data = (args[0] || {}) as { content: string; type: 'text' | 'emoji' };
+        const data = (args[0] || {}) as {
+          content: string;
+          type: 'text' | 'emoji';
+        };
         const message: ChatMessage = {
           id: generateMessageId(),
           userId: info.userId,
@@ -459,14 +517,19 @@ export class WatchRoomHub {
       case 'voice:ice': {
         if (!info) return;
         const data = (args[0] || {}) as SignalingData;
-        this.toSocket(data.targetUserId, event, [this.signalingPayload(event, socketId, data)]);
+        this.toSocket(data.targetUserId, event, [
+          this.signalingPayload(event, socketId, data),
+        ]);
         break;
       }
 
       // 语音聊天的服务端中转（策略非 webrtc 时用）
       case 'voice:audio-chunk': {
         if (!info) return;
-        const data = (args[0] || {}) as { audioData: number[]; sampleRate?: number };
+        const data = (args[0] || {}) as {
+          audioData: number[];
+          sampleRate?: number;
+        };
         this.toRoom(
           info.roomId,
           'voice:audio-chunk',
@@ -504,9 +567,14 @@ export class WatchRoomHub {
     }
   }
 
-  private signalingPayload(event: string, socketId: string, data: SignalingData): unknown {
+  private signalingPayload(
+    event: string,
+    socketId: string,
+    data: SignalingData
+  ): unknown {
     if (event.endsWith('offer')) return { userId: socketId, offer: data.offer };
-    if (event.endsWith('answer')) return { userId: socketId, answer: data.answer };
+    if (event.endsWith('answer'))
+      return { userId: socketId, answer: data.answer };
     return { userId: socketId, candidate: data.candidate };
   }
 
@@ -528,7 +596,12 @@ export class WatchRoomHub {
 
       if (isOwner && isExplicitLeave) {
         // 房主主动离开：立即解散，踢出所有成员
-        this.toRoom(roomId, 'room:deleted', [{ reason: 'owner_left' }], socketId);
+        this.toRoom(
+          roomId,
+          'room:deleted',
+          [{ reason: 'owner_left' }],
+          socketId
+        );
         for (const memberId of Array.from(roomMembers.keys())) {
           this.socketToRoom.delete(memberId);
         }
@@ -623,7 +696,12 @@ export class WatchRoomHub {
   }
 
   /** 发给房间里所有连接（对应 io.to(room)）；传 exceptSocketId 则排除发送者（对应 socket.to(room)） */
-  private toRoom(roomId: string, event: string, args: unknown[], exceptSocketId?: string): void {
+  private toRoom(
+    roomId: string,
+    event: string,
+    args: unknown[],
+    exceptSocketId?: string
+  ): void {
     for (const [id, meta] of Array.from(this.sockets)) {
       if (id === exceptSocketId) continue;
       if (this.socketToRoom.get(id)?.roomId === roomId) {
@@ -639,6 +717,8 @@ export class WatchRoomHub {
 
   private nextSocketId(): string {
     this.seq += 1;
-    return `s_${Date.now().toString(36)}_${this.seq}_${Math.random().toString(36).slice(2, 7)}`;
+    return `s_${Date.now().toString(36)}_${this.seq}_${Math.random()
+      .toString(36)
+      .slice(2, 7)}`;
   }
 }

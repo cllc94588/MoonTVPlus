@@ -1,11 +1,55 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { getVerifiedAuthInfoFromCookie } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
+import { isValidProxyToken } from '@/lib/proxy-auth';
 import { validateProxyUrlServerSide } from '@/lib/server/ssrf';
 
 export const runtime = 'nodejs';
 
 export const maxDuration = 60; // 设置最大执行时间为 60 秒
+
+function getCorsHeaders(request: NextRequest): Record<string, string> {
+  const origin = request.headers.get('origin');
+  if (!origin) {
+    return {};
+  }
+
+  const allowedOrigins = new Set<string>();
+  try {
+    allowedOrigins.add(new URL(request.url).origin);
+  } catch {
+    // request.url 在正常请求中总是合法的；解析失败时不放宽来源。
+  }
+
+  if (process.env.SITE_BASE) {
+    try {
+      allowedOrigins.add(new URL(process.env.SITE_BASE).origin);
+    } catch {
+      // 忽略非法的 SITE_BASE，只保留请求自身来源。
+    }
+  }
+
+  if (!allowedOrigins.has(origin)) {
+    return {};
+  }
+
+  return {
+    'Access-Control-Allow-Origin': origin,
+    Vary: 'Origin',
+  };
+}
+
+export async function OPTIONS(request: NextRequest) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: {
+      ...getCorsHeaders(request),
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Range, Content-Type',
+    },
+  });
+}
 
 /**
  * M3U8 代理接口
@@ -17,26 +61,26 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const m3u8Url = searchParams.get('url');
     const source = searchParams.get('source') || '';
-    const token = searchParams.get('token');
+    const token = searchParams.get('token') || '';
     const adBlockEnabled = searchParams.get('adblock') !== 'false';
     const proxySegments = searchParams.get('proxySegments') === 'true';
+    const corsHeaders = getCorsHeaders(request);
 
-    // Token 鉴权：如果环境变量设置了 token，则必须验证
-    const envToken = process.env.NEXT_PUBLIC_PROXY_M3U8_TOKEN;
-    if (envToken && envToken.trim() !== '') {
-      if (!token || token !== envToken) {
+    // 外部播放器携带 TVBox 订阅 Token；浏览器同源请求校验登录 Cookie。
+    const hasValidToken = await isValidProxyToken(token);
+
+    if (!hasValidToken) {
+      const authInfo = await getVerifiedAuthInfoFromCookie(request);
+      if (!authInfo) {
         return NextResponse.json(
-          { error: '无效的访问令牌' },
-          { status: 401 }
+          { error: 'Unauthorized' },
+          { status: 401, headers: corsHeaders }
         );
       }
     }
 
     if (!m3u8Url) {
-      return NextResponse.json(
-        { error: '缺少必要参数: url' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: '缺少必要参数: url' }, { status: 400 });
     }
 
     const DIRECT_PLAY_SOURCE = 'directplay';
@@ -54,7 +98,8 @@ export async function GET(request: NextRequest) {
     let origin = process.env.SITE_BASE;
     if (!origin) {
       // 从请求头中获取 Host 和协议
-      let host = request.headers.get('host') || request.headers.get('x-forwarded-host');
+      let host =
+        request.headers.get('host') || request.headers.get('x-forwarded-host');
 
       // 安全校验：防 Host 头注入漏洞 (要求仅包含合法域名或 IP 格式字符)
       if (host && !/^[a-zA-Z0-9.-]+(:\d+)?$/.test(host)) {
@@ -66,12 +111,18 @@ export async function GET(request: NextRequest) {
         try {
           host = new URL(request.url).host;
         } catch {
-          return NextResponse.json({ error: 'Invalid Request Host' }, { status: 400 });
+          return NextResponse.json(
+            { error: 'Invalid Request Host' },
+            { status: 400 }
+          );
         }
       }
 
-      const proto = request.headers.get('x-forwarded-proto') ||
-        (host.includes('localhost') || host.includes('127.0.0.1') ? 'http' : 'https');
+      const proto =
+        request.headers.get('x-forwarded-proto') ||
+        (host.includes('localhost') || host.includes('127.0.0.1')
+          ? 'http'
+          : 'https');
       origin = `${proto}://${host}`;
     }
 
@@ -79,11 +130,12 @@ export async function GET(request: NextRequest) {
     const m3u8UrlObj = new URL(m3u8Url);
     const response = await fetch(m3u8Url, {
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': '*/*',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        Accept: '*/*',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
         'Accept-Encoding': 'gzip, deflate, br',
-        'Referer': `${m3u8UrlObj.protocol}//${m3u8UrlObj.host}/`,
+        Referer: `${m3u8UrlObj.protocol}//${m3u8UrlObj.host}/`,
       },
     });
 
@@ -96,22 +148,29 @@ export async function GET(request: NextRequest) {
 
     // 后端 MIME Sniffing: 防御伪装成 m3u8 的大文件二进制流
     // 使用白名单策略：只有明确属于文本/m3u8 类型的才放行解析
-    const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    const isTextType = (
-      contentType === '' ||                                        // 无 Content-Type 时保守放行（后续有内容校验兜底）
-      contentType.includes('application/vnd.apple.mpegurl') ||     // 标准 m3u8
-      contentType.includes('application/x-mpegurl') ||             // 兼容 m3u8
-      contentType.includes('audio/mpegurl') ||                     // 兼容 m3u8
-      contentType.includes('text/') ||                             // text/plain 等
-      contentType.includes('application/json')                     // 部分 API 返回 JSON 格式的错误
-    );
+    const contentType = (
+      response.headers.get('content-type') || ''
+    ).toLowerCase();
+    const isTextType =
+      contentType === '' || // 无 Content-Type 时保守放行（后续有内容校验兜底）
+      contentType.includes('application/vnd.apple.mpegurl') || // 标准 m3u8
+      contentType.includes('application/x-mpegurl') || // 兼容 m3u8
+      contentType.includes('audio/mpegurl') || // 兼容 m3u8
+      contentType.includes('text/') || // text/plain 等
+      contentType.includes('application/json'); // 部分 API 返回 JSON 格式的错误
 
     if (!isTextType) {
       if (source === DIRECT_PLAY_SOURCE) {
-        console.log(`[Proxy-M3U8] 检测到非文本媒体流 (Content-Type: ${contentType}), 针对 directplay 直链代理模式，直接透传二进制流, URL: ${m3u8Url}`);
+        console.log(
+          `[Proxy-M3U8] 检测到非文本媒体流 (Content-Type: ${contentType}), 针对 directplay 直链代理模式，直接透传二进制流, URL: ${m3u8Url}`
+        );
         // 构造一个新的 Response 对象用于二进制直接透传，确保包含了支持跨域的 header
         const newHeaders = new Headers(response.headers);
-        newHeaders.set('Access-Control-Allow-Origin', '*');
+        newHeaders.delete('Access-Control-Allow-Origin');
+        newHeaders.delete('Access-Control-Allow-Credentials');
+        for (const [name, value] of Object.entries(corsHeaders)) {
+          newHeaders.set(name, value);
+        }
 
         // 如果源站返回了跨站相关的禁止头，尽量移除它们
         newHeaders.delete('X-Frame-Options');
@@ -124,15 +183,17 @@ export async function GET(request: NextRequest) {
         });
       }
 
-      console.warn(`[Proxy-M3U8] 拦截到非文本媒体流 (Content-Type: ${contentType}), 拒绝按文本解析, URL: ${m3u8Url}`);
+      console.warn(
+        `[Proxy-M3U8] 拦截到非文本媒体流 (Content-Type: ${contentType}), 拒绝按文本解析, URL: ${m3u8Url}`
+      );
       return NextResponse.json(
         {
           error: 'Unsupported Media Type',
           details: `The source returned Content-Type "${contentType}", which is not a text m3u8 playlist.`,
           fallbackToDirect: true,
-          originalUrl: m3u8Url
+          originalUrl: m3u8Url,
         },
-        { status: 415, headers: { 'Access-Control-Allow-Origin': '*' } }
+        { status: 415, headers: corsHeaders }
       );
     }
 
@@ -141,8 +202,14 @@ export async function GET(request: NextRequest) {
     // 二次内容校验：即使 Content-Type 通过了白名单，检查实际内容是否为有效的 m3u8
     // 有些服务器返回 text/plain 但实际内容是 HTML 错误页或其他格式
     const trimmedContent = m3u8Content.trimStart();
-    if (trimmedContent.length > 0 && !trimmedContent.startsWith('#EXTM3U') && !trimmedContent.startsWith('#EXT')) {
-      console.warn(`[Proxy-M3U8] 内容校验失败：响应体不以 #EXTM3U 或 #EXT 开头, 可能非有效 m3u8, URL: ${m3u8Url}`);
+    if (
+      trimmedContent.length > 0 &&
+      !trimmedContent.startsWith('#EXTM3U') &&
+      !trimmedContent.startsWith('#EXT')
+    ) {
+      console.warn(
+        `[Proxy-M3U8] 内容校验失败：响应体不以 #EXTM3U 或 #EXT 开头, 可能非有效 m3u8, URL: ${m3u8Url}`
+      );
       // 不直接拒绝（可能是不规范但仍可播放的 m3u8），仅打印警告继续处理
     }
 
@@ -155,12 +222,23 @@ export async function GET(request: NextRequest) {
         try {
           // 移除 TypeScript 类型注解,转换为纯 JavaScript
           const jsCode = customAdFilterCode
-            .replace(/(\w+)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*([,)])/g, '$1$3')
-            .replace(/\)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*\{/g, ') {')
-            .replace(/(const|let|var)\s+(\w+)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*=/g, '$1 $2 =');
+            .replace(
+              /(\w+)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*([,)])/g,
+              '$1$3'
+            )
+            .replace(
+              /\)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*\{/g,
+              ') {'
+            )
+            .replace(
+              /(const|let|var)\s+(\w+)\s*:\s*(string|number|boolean|any|void|never|unknown|object)\s*=/g,
+              '$1 $2 ='
+            );
 
           // 创建并执行自定义函数
-          const customFunction = new Function('type', 'm3u8Content',
+          const customFunction = new Function(
+            'type',
+            'm3u8Content',
             jsCode + '\nreturn filterAdsFromM3U8(type, m3u8Content);'
           );
           m3u8Content = customFunction(source, m3u8Content);
@@ -190,8 +268,8 @@ export async function GET(request: NextRequest) {
     return new NextResponse(m3u8Content, {
       headers: {
         'Content-Type': 'application/vnd.apple.mpegurl',
-        'Access-Control-Allow-Origin': '*',
         'Cache-Control': 'no-cache',
+        ...corsHeaders,
       },
     });
   } catch (error) {
@@ -220,7 +298,7 @@ function filterAdsFromM3U8Default(type: string, m3u8Content: string): string {
     'advert',
     'advertisement',
     '/adjump',
-    'redtraffic'
+    'redtraffic',
   ];
 
   // 按行分割M3U8内容
@@ -242,7 +320,7 @@ function filterAdsFromM3U8Default(type: string, m3u8Content: string): string {
       // 检查下一行 URL 是否包含广告关键字
       if (i + 1 < lines.length) {
         const nextLine = lines[i + 1];
-        const containsAdKeyword = adKeywords.some(keyword =>
+        const containsAdKeyword = adKeywords.some((keyword) =>
           nextLine.toLowerCase().includes(keyword.toLowerCase())
         );
 
@@ -307,7 +385,9 @@ function resolveM3u8Links(
 
         // 直链/全量代理模式：通过代理访问密钥，避免 CORS 问题
         if (source === 'directplay' || proxySegments) {
-          keyUri = `${proxyOrigin}/api/proxy/vod/segment?url=${encodeURIComponent(keyUri)}&source=${encodeURIComponent(source)}`;
+          keyUri = `${proxyOrigin}/api/proxy/vod/segment?url=${encodeURIComponent(
+            keyUri
+          )}&source=${encodeURIComponent(source)}`;
         }
 
         // 替换原来的 URI
@@ -353,10 +433,14 @@ function resolveM3u8Links(
       const tokenParam = token ? `&token=${encodeURIComponent(token)}` : '';
       const adBlockParam = adBlockEnabled ? '' : '&adblock=false';
       const proxySegmentsParam = proxySegments ? '&proxySegments=true' : '';
-      url = `${proxyOrigin}/api/proxy-m3u8?url=${encodeURIComponent(url)}${source ? `&source=${encodeURIComponent(source)}` : ''}${tokenParam}${adBlockParam}${proxySegmentsParam}`;
+      url = `${proxyOrigin}/api/proxy-m3u8?url=${encodeURIComponent(url)}${
+        source ? `&source=${encodeURIComponent(source)}` : ''
+      }${tokenParam}${adBlockParam}${proxySegmentsParam}`;
     } else if (source === 'directplay' || proxySegments) {
       // 直链/全量代理模式：通过代理访问媒体分片（ts/jpeg/png 等）
-      url = `${proxyOrigin}/api/proxy/vod/segment?url=${encodeURIComponent(url)}&source=${encodeURIComponent(source)}`;
+      url = `${proxyOrigin}/api/proxy/vod/segment?url=${encodeURIComponent(
+        url
+      )}&source=${encodeURIComponent(source)}`;
     }
 
     resolvedLines.push(url);
